@@ -1,0 +1,220 @@
+name: Build MAAC APK
+on: [push, workflow_dispatch]
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: maac-debug-key
+
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/maac/app
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.13.0" apply false
+              id("org.jetbrains.kotlin.android") version "2.3.0" apply false
+          }
+          EOF
+
+          echo "android.useAndroidX=true" > gradle.properties
+          echo "org.gradle.jvmargs=-Xmx4g" >> gradle.properties
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.maac.app"
+              compileSdk = 36
+              defaultConfig {
+                  applicationId = "com.maac.app"
+                  minSdk = 31
+                  targetSdk = 36
+                  versionCode = 1
+                  versionName = "0.1"
+                  ndk { abiFilters += "arm64-v8a" }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_21
+                  targetCompatibility = JavaVersion.VERSION_21
+              }
+          }
+          kotlin {
+              compilerOptions {
+                  jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
+                  freeCompilerArgs.add("-Xskip-metadata-version-check")
+              }
+          }
+          dependencies {
+              implementation("com.google.ai.edge.litertlm:litertlm-android:latest.release")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="MAAC" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <uses-native-library android:name="libvndksupport.so" android:required="false"/>
+                  <uses-native-library android:name="libOpenCL.so" android:required="false"/>
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:windowSoftInputMode="adjustResize"
+                      android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/maac/app/MainActivity.kt <<'EOF'
+          package com.maac.app
+
+          import android.app.Activity
+          import android.app.DownloadManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.widget.*
+          import com.google.ai.edge.litertlm.*
+          import kotlinx.coroutines.*
+          import java.io.File
+
+          class MainActivity : Activity() {
+              private val url = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm"
+              private val scope = MainScope()
+              private var engine: Engine? = null
+              private var chat: Conversation? = null
+              private lateinit var log: TextView
+              private lateinit var input: EditText
+              private lateinit var button: Button
+              private val model by lazy { File(getExternalFilesDir(null), "model.litertlm") }
+              private val prefs by lazy { getSharedPreferences("maac", MODE_PRIVATE) }
+              private val downloads by lazy { getSystemService(DownloadManager::class.java) }
+
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  log = TextView(this).apply { textSize = 16f; setTextIsSelectable(true) }
+                  input = EditText(this).apply { hint = "Напишите задачу" }
+                  button = Button(this)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      fitsSystemWindows = true
+                      addView(ScrollView(context).apply { addView(log) }, LinearLayout.LayoutParams(-1, 0, 1f))
+                      addView(input)
+                      addView(button)
+                  }
+                  setContentView(root)
+                  button.setOnClickListener { if (chat == null) download() else send() }
+                  scope.launch { watch() }
+              }
+
+              private fun download() {
+                  model.delete()
+                  val request = DownloadManager.Request(Uri.parse(url))
+                      .setTitle("Модель MAAC")
+                      .setDestinationInExternalFilesDir(this, null, model.name)
+                  prefs.edit().putLong("id", downloads.enqueue(request)).apply()
+                  scope.launch { watch() }
+              }
+
+              private suspend fun watch() {
+                  button.isEnabled = false
+                  while (true) {
+                      var status = -1
+                      var done = 0L
+                      var total = 0L
+                      downloads.query(DownloadManager.Query().setFilterById(prefs.getLong("id", -1))).use {
+                          if (it.moveToFirst()) {
+                              status = it.getInt(it.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+                              done = it.getLong(it.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
+                              total = it.getLong(it.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
+                          }
+                      }
+                      if (status == DownloadManager.STATUS_SUCCESSFUL && model.exists()) return load()
+                      if (status == -1 || status == DownloadManager.STATUS_FAILED || status == DownloadManager.STATUS_SUCCESSFUL) break
+                      log.text = "Скачивание: ${done / 1048576} из ${total / 1048576} МБ"
+                      delay(1000)
+                  }
+                  log.text = "Скачайте модель (около 2,6 ГБ, лучше по Wi-Fi)."
+                  button.text = "Скачать модель"
+                  button.isEnabled = true
+              }
+
+              private fun start(backend: Backend): Engine {
+                  val e = Engine(EngineConfig(modelPath = model.path, backend = backend, cacheDir = cacheDir.path))
+                  try { e.initialize() } catch (t: Throwable) { e.close(); throw t }
+                  return e
+              }
+
+              private suspend fun load() {
+                  log.text = "Загружаю модель, подождите..."
+                  try {
+                      withContext(Dispatchers.IO) {
+                          val e = try { start(Backend.GPU()) } catch (t: Throwable) { start(Backend.CPU()) }
+                          engine = e
+                          chat = e.createConversation()
+                      }
+                      log.text = "MAAC готов.\n"
+                      button.text = "Отправить"
+                  } catch (t: Throwable) {
+                      log.text = "Ошибка загрузки: ${t.message}"
+                      button.text = "Скачать заново"
+                  }
+                  button.isEnabled = true
+              }
+
+              private fun send() {
+                  val text = input.text.toString().trim()
+                  if (text.isEmpty()) return
+                  input.text.clear()
+                  button.isEnabled = false
+                  log.append("\nВы: $text\n\nMAAC: ")
+                  scope.launch {
+                      try {
+                          chat!!.sendMessageAsync(text).flowOn(Dispatchers.IO).collect { log.append(it.toString()) }
+                      } catch (t: Throwable) {
+                          log.append("Ошибка: ${t.message}")
+                      }
+                      log.append("\n")
+                      button.isEnabled = true
+                  }
+              }
+
+              override fun onDestroy() {
+                  scope.cancel()
+                  chat?.close()
+                  engine?.close()
+                  super.onDestroy()
+              }
+          }
+          EOF
+          sed -i 's/^import kotlinx.coroutines.\*$/import kotlinx.coroutines.*\nimport kotlinx.coroutines.flow.flowOn/' app/src/main/java/com/maac/app/MainActivity.kt
+
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MAAC-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
