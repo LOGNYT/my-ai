@@ -49,8 +49,8 @@ jobs:
                   applicationId = "com.maac.app"
                   minSdk = 31
                   targetSdk = 36
-                  versionCode = 10
-                  versionName = "1.0"
+                  versionCode = 11
+                  versionName = "1.1"
                   ndk { abiFilters += "arm64-v8a" }
               }
               compileOptions {
@@ -92,6 +92,11 @@ jobs:
           package com.maac.app
 
           import android.app.*
+          import android.text.SpannableString
+          import android.text.Spanned
+          import android.text.style.ClickableSpan
+          import android.text.method.LinkMovementMethod
+          import android.view.View
           import android.content.Intent
           import android.graphics.BitmapFactory
           import android.graphics.Bitmap
@@ -153,7 +158,7 @@ jobs:
 
               override fun onCreate(state: Bundle?) {
                   super.onCreate(state)
-                  log = TextView(this).apply { textSize = 16f; setTextIsSelectable(true) }
+                  log = TextView(this).apply { textSize = 16f; setTextIsSelectable(true); movementMethod = LinkMovementMethod.getInstance() }
                   input = EditText(this).apply { hint = "Напишите задачу" }
                   button = Button(this)
                   scroll = ScrollView(this).apply { addView(log) }
@@ -181,6 +186,18 @@ jobs:
 
               private fun print(s: String) {
                   log.append(s)
+                  scroll.post { scroll.scrollTo(0, log.height) }
+              }
+
+              private fun attach(name: String) {
+                  val card = SpannableString("\n📄 $name  (открыть)\n")
+                  card.setSpan(object : ClickableSpan() {
+                      override fun onClick(widget: View) {
+                          val f = safe(name)
+                          if (!busy && f.isFile) edit(f)
+                      }
+                  }, 1, card.length - 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  log.append(card)
                   scroll.post { scroll.scrollTo(0, log.height) }
               }
 
@@ -273,7 +290,11 @@ jobs:
                                   answer.append(it.toString()); print(it.toString())
                               }
                               if (answer.contains("<file ") && !answer.contains("</file>")) print("\n[Файл обрезан и не сохранён. Попросите часть поменьше.]")
-                              val results = command.findAll(answer).toList().map { run(it) }
+                              val found = command.findAll(answer).toList()
+                              val results = found.map { run(it) }
+                              found.zip(results).forEach { (m, r) ->
+                                  if (m.groupValues[1].isNotEmpty() && r.first.startsWith("[Сохранён")) attach(m.groupValues[1])
+                              }
                               if (results.isEmpty()) break
                               print("\n" + results.joinToString("\n") { it.first })
                               if (results.none { it.second != null }) break
