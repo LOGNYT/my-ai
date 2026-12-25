@@ -49,8 +49,8 @@ jobs:
                   applicationId = "com.maac.app"
                   minSdk = 31
                   targetSdk = 36
-                  versionCode = 14
-                  versionName = "1.4"
+                  versionCode = 21
+                  versionName = "2.2"
                   ndk { abiFilters += "arm64-v8a" }
               }
               compileOptions {
@@ -67,12 +67,17 @@ jobs:
           dependencies {
               implementation("com.google.ai.edge.litertlm:litertlm-android:latest.release")
               implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+              implementation("androidx.drawerlayout:drawerlayout:1.2.0")
           }
           EOF
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
               <application android:label="MAAC" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
                   <uses-native-library android:name="libvndksupport.so" android:required="false"/>
                   <uses-native-library android:name="libOpenCL.so" android:required="false"/>
@@ -84,6 +89,7 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
                   </activity>
+              <service android:name=".KeepService" android:foregroundServiceType="dataSync" android:exported="false"/>
               </application>
           </manifest>
           EOF
@@ -92,6 +98,12 @@ jobs:
           package com.maac.app
 
           import android.app.*
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.text.style.ForegroundColorSpan
+          import android.text.style.StyleSpan
+          import android.view.Gravity
+          import androidx.drawerlayout.widget.DrawerLayout
           import android.text.SpannableString
           import android.text.Spanned
           import android.text.style.ClickableSpan
@@ -104,6 +116,8 @@ jobs:
           import java.util.zip.*
           import android.net.Uri
           import android.os.Bundle
+          import android.os.Build
+          import android.os.PowerManager
           import android.webkit.*
           import android.widget.*
           import com.google.ai.edge.litertlm.*
@@ -113,9 +127,46 @@ jobs:
           import kotlin.coroutines.resume
 
           class MainActivity : Activity() {
-              private val big get() = prefs.getBoolean("big", false)
-              private val url get() = "https://huggingface.co/litert-community/gemma-4-" + (if (big) "E4B-it-litert-lm/resolve/main/gemma-4-E4B-it" else "E2B-it-litert-lm/resolve/main/gemma-4-E2B-it") + ".litertlm"
-              private val idKey get() = if (big) "id4" else "id"
+              private class Ai(val title: String, val size: String, val file: String, val key: String, val path: String)
+              private val models = listOf(
+                  Ai("Gemma 4 E2B: основная", "2,6 ГБ", "model.litertlm", "id", "gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it"),
+                  Ai("Gemma 4 E4B: тяжёлая", "3,7 ГБ", "model4.litertlm", "id4", "gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it"),
+                  Ai("Qwen2.5 Coder 1.5B: код", "1,1 ГБ", "coder.litertlm", "idQ", "Qwen2.5-Coder-1.5B-Instruct/resolve/main/Qwen2.5-Coder-1.5B-Instruct_int4"),
+                  Ai("Qwen2.5 1.5B: общая", "1,6 ГБ", "qwen.litertlm", "idG", "Qwen2.5-1.5B-Instruct/resolve/main/Qwen2.5-1.5B-Instruct_multi-prefill-seq_q8_ekv4096"),
+                  Ai("DeepSeek R1 1.5B: рассуждает", "1,8 ГБ", "deepseek.litertlm", "idD", "DeepSeek-R1-Distill-Qwen-1.5B/resolve/main/DeepSeek-R1-Distill-Qwen-1.5B_multi-prefill-seq_q8_ekv4096"))
+              private val current get() = prefs.getInt("model", if (prefs.getBoolean("big", false)) 1 else 0)
+              private val big get() = current == 1
+              private val small get() = current > 1
+              private val url get() = "https://huggingface.co/litert-community/" + models[current].path + ".litertlm"
+              private val idKey get() = models[current].key
+              private lateinit var drawer: DrawerLayout
+              private val accent = 0xFF8B6CFF.toInt()
+              private val card = 0xFF252533.toInt()
+
+              private fun round(color: Int) = GradientDrawable().apply { setColor(color); cornerRadius = 36f }
+
+              private fun panel(): View {
+                  val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 32, 32, 32) }
+                  models.forEachIndexed { i, m ->
+                      if (i == 0 || i == 2) list.addView(TextView(this).apply { text = if (i == 0) "Основные модели" else "Маленькие модели"; textSize = 18f; setTextColor(accent); setPadding(0, 32, 0, 16) })
+                      list.addView(Button(this).apply {
+                          isAllCaps = false
+                          background = round(if (i == current) accent else card)
+                          val have = File(getExternalFilesDir(null), m.file).exists()
+                          gravity = Gravity.START
+                          setPadding(32, 24, 32, 24)
+                          val can = when (i) {
+                              0 -> "✅ файлы и агент\n✅ картинки и звук\n✅ команда, дуо, без пользователя"
+                              1 -> "✅ файлы и агент\n✅ команда, дуо, без пользователя\n❌ картинки и звук\n⚠️ может вылетать"
+                              else -> "✅ чат и код (блок кода сохраняет в файл)\n❌ агент, интернет и режимы\n❌ картинки и звук"
+                          }
+                          text = m.title + "\n" + m.size + (if (have) " • на телефоне" else "") + "\n\n" + can
+                          setOnClickListener { if (!busy && i != current) { prefs.edit().putInt("model", i).commit(); recreate() } else drawer.closeDrawers() }
+                      }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = 16 })
+                  }
+                  return ScrollView(this).apply { setBackgroundColor(0xFF1A1A24.toInt()); fitsSystemWindows = true; isClickable = true; addView(list) }
+              }
+
               private var chatId = System.currentTimeMillis()
               private var context = ""
               private val chats by lazy { File(filesDir, "chats").apply { mkdirs() } }
@@ -138,14 +189,18 @@ jobs:
           browse это полный поиск по всему интернету в браузере с аккаунтом пользователя. Используй его, когда Википедии мало или сайту нужен вход. Пароли не спрашивай.
           <pack name="mymod.mcaddon"/>
           pack упаковывает папку с тем же именем (для mymod.mcaddon это папка mymod/) и прикрепляет архив к ответу. Для Godot используй .zip, для Minecraft Bedrock .mcaddon с папками mymod/bp и mymod/rp. Вместо UUID в манифестах пиши UUID1, UUID2, UUID3, UUID4: приложение подставит настоящие. Сначала создай все файлы, потом pack.
-          Команда file создаёт или заменяет файл целиком. Перед изменением файла сначала прочитай его. Программы делай на HTML и JavaScript: только их можно запустить. В именах можно указывать папки (scripts/player.gd). Умеешь писать проекты Godot 4 (project.godot, .tscn, .gd): их нельзя запустить здесь, пользователь экспортирует ZIP. Не пиши команды, если файлы не нужны."""
+          Команда file создаёт или заменяет файл целиком. Перед изменением файла сначала прочитай его. Ты можешь создавать текстовые файлы любого типа, включая .gd, .tscn, project.godot, .java и .json. Никогда не отказывайся из-за типа файла. Команда run работает только для .html, остальное проверяет пользователь: для них run не используй. В именах можно указывать папки (scripts/player.gd). Умеешь писать проекты Godot 4 (project.godot, .tscn, .gd): их нельзя запустить здесь, пользователь экспортирует ZIP. Всегда пиши код целиком, без «...» и заглушек. Не пиши команды, если файлы не нужны."""
               private val command = Regex("""<file name="([^"]+)">\n?(.*?)</file>|<(read|delete|lib|run|search|web|download|browse|pack) name="([^"]+)"\s*/>|<list\s*/>""", RegexOption.DOT_MATCHES_ALL)
               private val scope = MainScope()
               private var engine: Engine? = null
               private var chat: Conversation? = null
               private var busy = false
+              private var turnkey = false
+              private var silent = false
               private var stopped = false
               private lateinit var auto: CheckBox
+              private lateinit var team: CheckBox
+              private lateinit var duo: CheckBox
               private var fromWeb = false
               private var media: Content? = null
               private val guides = listOf(
@@ -160,7 +215,7 @@ jobs:
               private lateinit var scroll: ScrollView
               private lateinit var input: EditText
               private lateinit var button: Button
-              private val model get() = File(getExternalFilesDir(null), if (big) "model4.litertlm" else "model.litertlm")
+              private val model get() = File(getExternalFilesDir(null), models[current].file)
               private val project by lazy { File(filesDir, "project").apply { mkdirs() } }
               private val prefs by lazy { getSharedPreferences("maac", MODE_PRIVATE) }
               private val downloads by lazy { getSystemService(DownloadManager::class.java) }
@@ -171,6 +226,20 @@ jobs:
                   input = EditText(this).apply { hint = "Напишите задачу" }
                   button = Button(this)
                   auto = CheckBox(this).apply { text = "Без пользователя (крупные задачи)" }
+                  team = CheckBox(this).apply { text = "Командная работа (план, код, проверка)" }
+                  duo = CheckBox(this).apply { text = "Дуо (два варианта от разных моделей)" }
+                  team.setOnCheckedChangeListener { _, on -> if (on) duo.isChecked = false }
+                  duo.setOnCheckedChangeListener { _, on -> if (on) team.isChecked = false }
+                  if (small) listOf(auto, team, duo).forEach { it.visibility = View.GONE }
+                  val modes = arrayOf("Обычный", "Без пользователя", "Командная работа", "Дуо", "Проект под ключ (фоном)")
+                  val mode = Button(this).apply { text = "Режим: Обычный"; isAllCaps = false; background = round(card) }
+                  mode.setOnClickListener {
+                      if (!busy) AlertDialog.Builder(this).setItems(modes) { _, i ->
+                          auto.isChecked = i == 1; team.isChecked = i == 2; duo.isChecked = i == 3; turnkey = i == 4
+                          mode.text = "Режим: " + modes[i]
+                      }.show()
+                  }
+                  if (small) mode.visibility = View.GONE
                   scroll = ScrollView(this).apply { addView(log) }
                   val top = LinearLayout(this).apply {
                       addView(Button(context).apply { text = "Файлы"; setOnClickListener { if (!busy) showFiles() } })
@@ -179,20 +248,32 @@ jobs:
                       addView(Button(context).apply { text = "Чаты"; setOnClickListener { if (!busy) showChats() } })
                   }
                   top.addView(Button(this).apply { text = "Инстр."; setOnClickListener { showTools() } })
-                  for (i in 0 until top.childCount) top.getChildAt(i).layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                  top.addView(Button(this).apply { text = "☰"; setOnClickListener { drawer.openDrawer(Gravity.START) } }, 0)
+                  for (i in 0 until top.childCount) (top.getChildAt(i) as Button).apply {
+                      layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(4, 4, 4, 4) }
+                      textSize = 11f; isAllCaps = false; setPadding(0, 0, 0, 0); background = round(card)
+                  }
+                  button.background = round(accent)
+                  input.background = round(card); input.setPadding(36, 28, 36, 28)
+                  log.setPadding(28, 16, 28, 16)
                   val three = File(project, "three.min.js")
                   if (!three.exists()) assets.open("three.min.js").use { a -> three.outputStream().use { a.copyTo(it) } }
                   val crashed = prefs.getBoolean("loadingBig", false)
-                  if (crashed) prefs.edit().putBoolean("big", false).putBoolean("loadingBig", false).apply()
-                  setContentView(LinearLayout(this).apply {
+                  if (crashed) prefs.edit().putInt("model", 0).putBoolean("loadingBig", false).apply()
+                  val main = LinearLayout(this).apply {
+                      setBackgroundColor(0xFF121218.toInt())
                       orientation = LinearLayout.VERTICAL
                       fitsSystemWindows = true
                       addView(top)
                       addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-                      addView(auto)
+                      addView(mode)
                       addView(input)
                       addView(button)
-                  })
+                  }
+                  drawer = DrawerLayout(this)
+                  drawer.addView(main, DrawerLayout.LayoutParams(-1, -1))
+                  drawer.addView(panel(), DrawerLayout.LayoutParams((300 * resources.displayMetrics.density).toInt(), -1).apply { gravity = Gravity.START })
+                  setContentView(drawer)
                   button.setOnClickListener {
                       if (busy) { stopped = true; runCatching { chat?.cancelProcess() } }
                       else if (chat == null) download() else send()
@@ -201,7 +282,12 @@ jobs:
               }
 
               private fun print(s: String) {
-                  log.append(s)
+                  val t = SpannableString(s)
+                  if (s.startsWith("\nВы:") || s.startsWith("\nMAAC:") || s.startsWith("\n—")) {
+                      t.setSpan(ForegroundColorSpan(accent), 0, s.length, 0)
+                      t.setSpan(StyleSpan(Typeface.BOLD), 0, s.length, 0)
+                  }
+                  log.append(t)
                   scroll.post { scroll.scrollTo(0, log.height) }
               }
 
@@ -217,7 +303,9 @@ jobs:
                   scroll.post { scroll.scrollTo(0, log.height) }
               }
 
-              private fun conversation() = engine!!.createConversation(ConversationConfig(systemInstruction = Contents.of(system)))
+              private fun conversation() = engine!!.createConversation(ConversationConfig(
+                  systemInstruction = Contents.of(if (small) "Ты помощник-программист. Отвечай на языке пользователя. Весь код давай целиком в одном блоке ```." else system),
+                  samplerConfig = SamplerConfig(topK = 40, topP = 0.95, temperature = 0.4)))
 
               private fun newChat(saved: File? = null) {
                   if (busy || engine == null) return
@@ -272,7 +360,7 @@ jobs:
                       log.text = "Скачивание: ${done / 1048576} МБ"
                       delay(1000)
                   }
-                  log.text = if (big) "Скачайте E4B (около 3,7 ГБ, лучше по Wi-Fi)." else "Скачайте E2B (около 2,6 ГБ, лучше по Wi-Fi)."
+                  log.text = "Скачайте ${models[current].title} (${models[current].size}, лучше по Wi-Fi). Другие модели: кнопка ☰."
                   button.text = "Скачать модель"
                   button.isEnabled = true
               }
@@ -281,6 +369,7 @@ jobs:
                   val e = Engine(EngineConfig(modelPath = model.path, backend = backend,
                       visionBackend = if (multi) backend else null,
                       audioBackend = if (multi) Backend.CPU() else null,
+                      maxNumTokens = if (big) 2048 else null,
                       cacheDir = cacheDir.path))
                   try { e.initialize() } catch (t: Throwable) { e.close(); throw t }
                   return e
@@ -288,27 +377,31 @@ jobs:
 
               private suspend fun load() {
                   log.text = "Загружаю модель, подождите..."
-                  if (big) prefs.edit().putBoolean("loadingBig", true).commit()
+                  busy = true
+                  if (current != 0) prefs.edit().putBoolean("loadingBig", true).commit()
                   try {
                       withContext(Dispatchers.IO) {
-                          engine = runCatching { start(Backend.GPU(), true) }
-                              .recoverCatching { start(Backend.CPU(), true) }
+                          engine = if (small) start(Backend.CPU(), false) else runCatching { start(Backend.GPU(), !big) }
+                              .recoverCatching { start(Backend.CPU(), !big) }
                               .getOrElse { start(Backend.CPU(), false) }
                           chat = conversation()
                       }
-                      log.text = "MAAC готова.\n"
+                      log.text = "MAAC готова. Модель: ${models[current].title}\n"
                       button.text = "Отправить"
                   } catch (t: Throwable) {
                       log.text = "Ошибка загрузки: ${t.message}"
                       button.text = "Скачать заново"
                   }
                   prefs.edit().putBoolean("loadingBig", false).apply()
+                  busy = false
                   button.isEnabled = true
               }
 
               private fun send() {
                   val text = input.text.toString().trim()
                   if (text.isEmpty()) return
+                  if (turnkey) { runProject(text); return }
+                  if (duo.isChecked) { runDuo(text); return }
                   input.text.clear()
                   busy = true
                   stopped = false
@@ -322,16 +415,33 @@ jobs:
                   print("\nВы: $text\n")
                   scope.launch {
                       try {
-                          val notes = guides.filter { it.first.containsMatchIn(text) }.joinToString("\n") { it.second }
+                          val notes = guides.filter { !small && it.first.containsMatchIn(text) }.joinToString("\n") { it.second }
                           var message = if (notes.isEmpty()) text else "Подсказки:\n" + notes + "\n\nЗадача: " + text
                           if (context.isNotEmpty()) { message = "Конец прошлой беседы:\n" + context + "\n\n" + message; context = "" }
                           if (work) message += "\n\nРежим без пользователя: не задавай вопросов, сам прими решения. Сначала запиши план в plan.md, потом выполняй по одному шагу командами. Когда всё сделано и проверено, напиши слово ГОТОВО."
+                          if (!small && Regex("(?i)платформер|platformer").containsMatchIn(text) && Regex("(?i)godot|годот").containsMatchIn(text) && !File(project, "godot/project.godot").exists()) {
+                              File(project, "godot").mkdirs()
+                              for (n in listOf("project.godot", "main.tscn", "main.gd", "player.gd"))
+                                  assets.open("godot/" + n).use { a -> safe("godot/" + n).outputStream().use { a.copyTo(it) } }
+                              print("\n[Создан рабочий шаблон платформера в папке godot/]\n")
+                              message += "\n\nВ папке godot/ уже есть рабочий проект: project.godot, main.tscn, main.gd (уровень и кнопки), player.gd. Не создавай его заново. Прочитай main.gd и player.gd, внеси изменения по задаче и выполни pack godot.zip."
+                          }
                           var restarts = 0
+                          val useTeam = team.isChecked
+                          val task = message
+                          val queue = ArrayDeque<String>()
+                          var phase = 0
+                          var last = ""
+                          if (useTeam) {
+                              print("\n— Руководитель —")
+                              message = "Ты руководитель. Раздели задачу на 2-5 маленьких шагов нумерованным списком. Без кода и команд.\n" + task
+                          }
+                          while (!stopped) {
                           for (step in 1..(if (work) 25 else 6)) {
                               if (stopped) break
                               print("\nMAAC: ")
                               val answer = StringBuilder()
-                              val content = if (step == 1 && attached != null) Contents.of(attached, Content.Text(message)) else Contents.of(message)
+                              val content = if (step == 1 && attached != null && current == 0) Contents.of(attached, Content.Text(message)) else Contents.of(message)
                               try {
                                   chat!!.sendMessageAsync(content).flowOn(Dispatchers.IO).collect {
                                       answer.append(it.toString()); print(it.toString())
@@ -345,6 +455,9 @@ jobs:
                                   continue
                               }
                               if (stopped) break
+                              last = answer.toString()
+                              if (small) { saveBlock(last, "code/${System.currentTimeMillis()}"); break }
+                              if (useTeam && phase == 0) break
                               if (answer.contains("<file ") && !answer.contains("</file>")) print("\n[Файл обрезан и не сохранён. Попросите часть поменьше.]")
                               val found = command.findAll(answer).toList()
                               val results = found.map { run(it) }
@@ -361,6 +474,20 @@ jobs:
                               if (work && answer.contains("ГОТОВО") && results.none { it.second != null }) break
                               message = "Результаты команд:\n" + results.joinToString("\n") { it.second ?: it.first }
                           }
+                              if (!useTeam || stopped) break
+                              if (phase == 0) {
+                                  val steps = last.lines().map { it.trim() }.filter { it.matches(Regex("\\d+[.)].+")) }.take(5).ifEmpty { listOf(task) }
+                                  steps.forEach { queue.add("\nТы программист. Выполни только этот шаг: " + it) }
+                                  queue.add("\nТы проверяющий. Прочитай файлы командой read, найди ошибки и исправь их.")
+                              }
+                              val next = queue.removeFirstOrNull() ?: break
+                              phase++
+                              // у каждой роли свой свежий разговор на той же модели
+                              chat?.close()
+                              chat = conversation()
+                              print(if (queue.isEmpty()) "\n— Проверяющий —" else "\n— Программист, шаг $phase —")
+                              message = "Общая задача: " + task + "\nФайлы в проекте: " + names().joinToString() + next
+                          }
                       } catch (t: Throwable) {
                           if (!stopped) print("Ошибка: ${t.message}. Откройте «Чаты» и начните новый.")
                       }
@@ -371,6 +498,191 @@ jobs:
                       File(chats, chatId.toString()).writeText(log.text.toString())
                       busy = false
                       button.isEnabled = true
+                  }
+              }
+
+              private val coder get() = File(getExternalFilesDir(null), "coder.litertlm")
+
+              private fun coderReady(): Boolean {
+                  var status = -1
+                  downloads.query(DownloadManager.Query().setFilterById(prefs.getLong("idQ", -1))).use {
+                      if (it.moveToFirst()) status = it.getInt(it.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+                  }
+                  if (coder.exists() && (status == -1 || status == DownloadManager.STATUS_SUCCESSFUL)) return true
+                  if (status == -1 || status == DownloadManager.STATUS_FAILED || status == DownloadManager.STATUS_SUCCESSFUL) {
+                      coder.delete()
+                      val request = DownloadManager.Request(Uri.parse("https://huggingface.co/litert-community/Qwen2.5-Coder-1.5B-Instruct/resolve/main/Qwen2.5-Coder-1.5B-Instruct_int4.litertlm"))
+                          .setTitle("Qwen Coder для дуо")
+                          .setDestinationInExternalFilesDir(this, null, coder.name)
+                      prefs.edit().putLong("idQ", downloads.enqueue(request)).apply()
+                  }
+                  print("\n[Вторая модель скачивается (около 1,1 ГБ), смотрите уведомления. Потом отправьте задачу снова.]\n")
+                  return false
+              }
+
+              private fun unload() {
+                  chat?.close()
+                  chat = null
+                  engine?.close()
+                  engine = null
+              }
+
+              private fun runDuo(task: String) {
+                  if (!coderReady()) return
+                  input.text.clear()
+                  busy = true
+                  stopped = false
+                  button.text = "Стоп"
+                  print("\nВы: $task\n")
+                  val prompt = "Реши задачу по программированию. Дай свой вариант: весь код в одном блоке и короткое пояснение.\n" + task
+                  scope.launch {
+                      try {
+                          print("\n— Вариант 1 (Gemma) —\n")
+                          chat?.close()
+                          chat = engine!!.createConversation()
+                          variant(1, prompt)
+                          if (!stopped) {
+                              print("\n— Вариант 2 (Qwen Coder), загружаю... —\n")
+                              withContext(Dispatchers.IO) {
+                                  unload()
+                                  val e = Engine(EngineConfig(modelPath = coder.path, backend = Backend.CPU(), cacheDir = cacheDir.path))
+                                  engine = e
+                                  e.initialize()
+                                  chat = e.createConversation()
+                              }
+                              if (!stopped) variant(2, prompt)
+                          }
+                      } catch (t: Throwable) {
+                          if (!stopped) print("\nОшибка дуо: ${t.message}\n")
+                      }
+                      File(chats, chatId.toString()).writeText(log.text.toString())
+                      val saved = android.text.SpannableStringBuilder(log.text)
+                      // возвращаем основную модель
+                      withContext(Dispatchers.IO) { unload() }
+                      load()
+                      if (engine != null) log.text = saved.append("\n")
+                      busy = false
+                  }
+              }
+
+              private suspend fun variant(n: Int, prompt: String) {
+                  val answer = StringBuilder()
+                  chat!!.sendMessageAsync(prompt).flowOn(Dispatchers.IO).collect {
+                      answer.append(it.toString()); print(it.toString())
+                  }
+                  saveBlock(answer, "duo/$chatId-$n")
+              }
+
+              private fun saveBlock(answer: CharSequence, base: String) {
+                  val block = Regex("```(\\w*)\\n(.*?)```", RegexOption.DOT_MATCHES_ALL).find(answer) ?: return
+                  val ext = when (block.groupValues[1].lowercase()) {
+                      "html" -> "html"
+                      "javascript", "js" -> "js"
+                      "python", "py" -> "py"
+                      "java" -> "java"
+                      "gdscript" -> "gd"
+                      "json" -> "json"
+                      else -> "txt"
+                  }
+                  val name = "$base.$ext"
+                  safe(name).apply { parentFile?.mkdirs(); writeText(block.groupValues[2]) }
+                  attach(name)
+              }
+
+              private fun refs(t: String) = Regex("(?:src|href)=\"([^\"#:?]+)\"").findAll(t).map { it.groupValues[1] }.toList()
+
+              private suspend fun verify(files: Set<String>): List<String> {
+                  if (files.isEmpty()) return listOf("не создано ни одного файла")
+                  val bad = mutableListOf<String>()
+                  for (name in files) {
+                      val f = safe(name)
+                      if (!f.isFile) continue
+                      val t = f.readText()
+                      if (t.isBlank()) bad.add("$name пустой")
+                      if (Regex("(?m)^\\s*(//|#|<!--)\\s*(\\.\\.\\.|TODO)").containsMatchIn(t)) bad.add("$name: есть заглушки")
+                      if (name.endsWith(".json") || name.endsWith(".mcmeta"))
+                          runCatching { if (t.trim().startsWith("[")) org.json.JSONArray(t) else org.json.JSONObject(t) }.onFailure { bad.add("$name: ошибка JSON ${it.message}") }
+                      if (name.endsWith(".html")) {
+                          refs(t).filter { !File(f.parentFile, it).isFile }.forEach { bad.add("$name: нет файла $it") }
+                          val errors = StringBuilder()
+                          runCatching { val d = preview(f, errors); delay(4000); d.dismiss() }.onFailure { bad.add("$name: не удалось запустить") }
+                          if (errors.isNotEmpty()) bad.add("$name: " + errors.take(500))
+                      }
+                  }
+                  return bad
+              }
+
+              private fun runProject(task: String) {
+                  if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 3)
+                  startForegroundService(Intent(this, KeepService::class.java))
+                  input.text.clear()
+                  busy = true; stopped = false; silent = true; auto.isChecked = true
+                  print("\nВы: $task\n\n[Работаю над проектом, приложение можно свернуть]\n")
+                  scope.launch {
+                      val done = linkedSetOf<String>()
+                      var finished = false
+                      try {
+                          var message = "Задача: $task\nСделай проект полностью, без заглушек и вопросов. Когда всё готово, напиши ГОТОВО."
+                          var fresh = true
+                          var used = 0
+                          var failures = 0
+                          var reviewed = false
+                          for (step in 1..60) {
+                              if (stopped) break
+                              button.text = "Стоп · шаг $step"
+                              if (fresh || used > 9000) {
+                                  chat?.close(); chat = conversation(); fromWeb = false
+                                  if (step > 1) message = "Задача: $task\nУже есть файлы: ${done.joinToString()}.\n$message"
+                                  fresh = false; used = 0
+                              }
+                              val answer = StringBuilder()
+                              try {
+                                  chat!!.sendMessageAsync(message).flowOn(Dispatchers.IO).collect { answer.append(it.toString()) }
+                              } catch (t: Throwable) {
+                                  if (stopped || ++failures > 5) throw t
+                                  fresh = true
+                                  continue
+                              }
+                              used += message.length + answer.length
+                              if (stopped) break
+                              val found = command.findAll(answer).toList()
+                              val results = found.map { run(it) }
+                              found.zip(results).forEach { (m, r) -> if (m.groupValues[1].isNotEmpty() && r.first.startsWith("[Сохранён")) done.add(m.groupValues[1]) }
+                              if (results.any { it.second != null }) {
+                                  message = "Результаты команд:\n" + results.joinToString("\n") { it.second ?: it.first }
+                              } else if (!answer.contains("ГОТОВО")) {
+                                  message = "Продолжай командами. Когда всё готово, напиши ГОТОВО."
+                              } else {
+                                  val bad = verify(done)
+                                  if (bad.isNotEmpty()) message = "Проверка не пройдена, исправь:\n" + bad.joinToString("\n")
+                                  else if (!reviewed) {
+                                      reviewed = true; fresh = true
+                                      message = "Ты проверяющий. Прочитай файлы командой read, найди ошибки и недоделки, исправь. Потом напиши ГОТОВО."
+                                  } else { finished = true; break }
+                              }
+                          }
+                          val bad = verify(done)
+                          print(if (finished && bad.isEmpty()) "\n✅ Проект готов, автопроверки пройдены.\n"
+                              else "\n⚠️ Проект не доведён до конца или есть замечания:\n" + bad.joinToString("\n") + "\n")
+                          if (done.isNotEmpty()) {
+                              val out = "project-" + System.currentTimeMillis() / 1000
+                              val all = done + done.filter { it.endsWith(".html") && safe(it).isFile }.flatMap { h -> refs(safe(h).readText()).map { File(h).resolveSibling(it).path } }
+                              all.forEach { n -> runCatching { safe(n).copyTo(safe("$out/$n"), true) } }
+                              pack("$out.zip")
+                              safe(out).deleteRecursively()
+                              done.filter { it.endsWith(".html") }.forEach { attach(it) }
+                          }
+                      } catch (t: Throwable) {
+                          print("\nРабота прервана: ${t.message}\n")
+                      }
+                      silent = false; auto.isChecked = false; busy = false
+                      button.text = "Отправить"
+                      File(chats, chatId.toString()).writeText(log.text.toString())
+                      stopService(Intent(this@MainActivity, KeepService::class.java))
+                      val open = PendingIntent.getActivity(this@MainActivity, 0, packageManager.getLaunchIntentForPackage(packageName), PendingIntent.FLAG_IMMUTABLE)
+                      getSystemService(NotificationManager::class.java).notify(2, Notification.Builder(this@MainActivity, "maac")
+                          .setSmallIcon(android.R.drawable.stat_sys_download_done).setContentTitle("MAAC закончила работу")
+                          .setContentIntent(open).setAutoCancel(true).build())
                   }
               }
 
@@ -649,7 +961,7 @@ jobs:
                   else "[Найдены ошибки, исправляю]" to "Ошибки в ${f.name}:\n" + errors.take(1000)
               }
 
-              private suspend fun confirm(question: String) = suspendCancellableCoroutine<Boolean> { c ->
+              private suspend fun confirm(question: String): Boolean = if (silent) false else suspendCancellableCoroutine<Boolean> { c ->
                   AlertDialog.Builder(this).setMessage(question).setCancelable(false)
                       .setPositiveButton("Да") { _, _ -> c.resume(true) }
                       .setNegativeButton("Нет") { _, _ -> c.resume(false) }
@@ -659,15 +971,10 @@ jobs:
               private fun showTools() {
                   val tools = listOf(
                       "Godot 4.8 (редактор игр)" to "https://godotengine.org/download/android/",
-                      "Termux (терминал и Python)" to "https://f-droid.org/packages/com.termux/",
-                      (if (big) "Переключить на модель E2B (быстрее)" else "Переключить на модель E4B (умнее)") to ""
+                      "Termux (терминал и Python)" to "https://f-droid.org/packages/com.termux/"
                   )
-                  AlertDialog.Builder(this).setTitle("Инструменты и модель")
+                  AlertDialog.Builder(this).setTitle("Инструменты")
                       .setItems(tools.map { it.first }.toTypedArray()) { _, i ->
-                          if (tools[i].second.isEmpty()) {
-                              if (!busy) { prefs.edit().putBoolean("big", !big).commit(); recreate() }
-                              return@setItems
-                          }
                           runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(tools[i].second))) }
                               .onFailure { Toast.makeText(this, "Нет браузера", Toast.LENGTH_LONG).show() }
                       }.show()
@@ -725,16 +1032,131 @@ jobs:
               }
 
               override fun onDestroy() {
+                  stopService(Intent(this, KeepService::class.java))
                   scope.cancel()
                   chat?.close()
                   engine?.close()
                   super.onDestroy()
               }
           }
+
+          class KeepService : Service() {
+              private var lock: PowerManager.WakeLock? = null
+              override fun onBind(intent: Intent?) = null
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("maac", "MAAC", NotificationManager.IMPORTANCE_LOW))
+                  startForeground(1, Notification.Builder(this, "maac").setSmallIcon(android.R.drawable.stat_notify_sync).setContentTitle("MAAC работает над проектом").build())
+                  if (lock == null) lock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "maac:work").apply { acquire(3600000L) }
+                  return START_NOT_STICKY
+              }
+              override fun onDestroy() { lock?.let { if (it.isHeld) it.release() } }
+          }
           EOF
 
           mkdir -p app/src/main/assets
           curl -fsSL https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js -o app/src/main/assets/three.min.js
+
+          mkdir -p app/src/main/assets/godot
+          cat > app/src/main/assets/godot/project.godot <<'EOF'
+          config_version=5
+
+          [application]
+          config/name="MAAC Platformer"
+          run/main_scene="res://main.tscn"
+
+          [display]
+          window/size/viewport_width=1280
+          window/size/viewport_height=720
+          window/stretch/mode="canvas_items"
+          window/handheld/orientation=4
+          EOF
+          cat > app/src/main/assets/godot/main.tscn <<'EOF'
+          [gd_scene load_steps=2 format=3]
+
+          [ext_resource type="Script" path="res://main.gd" id="1"]
+
+          [node name="Main" type="Node2D"]
+          script = ExtResource("1")
+          EOF
+          cat > app/src/main/assets/godot/main.gd <<'EOF'
+          extends Node2D
+
+          const PLAYER := preload("res://player.gd")
+
+          func _ready() -> void:
+          	for action in ["left", "right", "jump"]:
+          		InputMap.add_action(action)
+          	# x, y, ширина платформы
+          	for p in [[0, 650, 900], [1000, 550, 300], [1400, 450, 300], [1850, 600, 800]]:
+          		add_platform(Vector2(p[0], p[1]), p[2])
+          	var player: CharacterBody2D = PLAYER.new()
+          	player.position = Vector2(100, 500)
+          	add_child(player)
+          	var ui := CanvasLayer.new()
+          	add_child(ui)
+          	add_button(ui, "left", "<", Vector2(40, 540))
+          	add_button(ui, "right", ">", Vector2(220, 540))
+          	add_button(ui, "jump", "^", Vector2(1090, 540))
+
+          func add_platform(pos: Vector2, width: float) -> void:
+          	var body := StaticBody2D.new()
+          	body.position = pos
+          	var shape := CollisionShape2D.new()
+          	var rect := RectangleShape2D.new()
+          	rect.size = Vector2(width, 40)
+          	shape.shape = rect
+          	shape.position = Vector2(width / 2, 20)
+          	body.add_child(shape)
+          	var view := ColorRect.new()
+          	view.size = Vector2(width, 40)
+          	view.color = Color.DARK_GREEN
+          	body.add_child(view)
+          	add_child(body)
+
+          func add_button(ui: CanvasLayer, action: String, text: String, pos: Vector2) -> void:
+          	var button := TouchScreenButton.new()
+          	button.position = pos + Vector2(75, 75)
+          	var rect := RectangleShape2D.new()
+          	rect.size = Vector2(150, 150)
+          	button.shape = rect
+          	button.action = action
+          	var label := Label.new()
+          	label.text = text
+          	label.position = Vector2(-20, -50)
+          	label.add_theme_font_size_override("font_size", 72)
+          	button.add_child(label)
+          	ui.add_child(button)
+          EOF
+          cat > app/src/main/assets/godot/player.gd <<'EOF'
+          extends CharacterBody2D
+
+          const SPEED := 350.0
+          const JUMP := -650.0
+          const GRAVITY := 1500.0
+
+          func _ready() -> void:
+          	var shape := CollisionShape2D.new()
+          	var rect := RectangleShape2D.new()
+          	rect.size = Vector2(50, 70)
+          	shape.shape = rect
+          	add_child(shape)
+          	var view := ColorRect.new()
+          	view.size = rect.size
+          	view.position = -rect.size / 2
+          	view.color = Color.ORANGE
+          	add_child(view)
+          	add_child(Camera2D.new())
+
+          func _physics_process(delta: float) -> void:
+          	velocity.y += GRAVITY * delta
+          	velocity.x = Input.get_axis("left", "right") * SPEED
+          	if Input.is_action_pressed("jump") and is_on_floor():
+          		velocity.y = JUMP
+          	move_and_slide()
+          	if position.y > 1200:
+          		position = Vector2(100, 500)
+          		velocity = Vector2.ZERO
+          EOF
 
       - name: Build
         run: gradle assembleDebug --no-daemon
